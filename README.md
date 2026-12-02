@@ -233,7 +233,7 @@ python analyze_stages_with_initialization.py \
     --test_list /path/to/generated_dataset/test.txt \
     --output_dir /path/to/results/stage_analysis \
     --clip_len 5 --crop_size 256 \
-    --sample_start 0 --max_samples 1000 \
+    --sample_start 0 --max_samples 100000 \
     --metric_frames all --device cuda:0
 ```
 
@@ -260,7 +260,7 @@ python analyze_displacement_updates.py \
     --checkpoint /path/to/checkpoint.pt --weights ema \
     --test_list /path/to/generated_dataset/test.txt \
     --output_dir /path/to/results/displacement_updates \
-    --clip_len 5 --crop_size 256 --max_samples 1000 \
+    --clip_len 5 --crop_size 256 --max_samples 100000 \
     --metric_frames all --device cuda:0
 ```
 
@@ -273,7 +273,7 @@ python analyze_image_updates.py \
     --checkpoint /path/to/checkpoint.pt --weights ema \
     --test_list /path/to/generated_dataset/test.txt \
     --output_dir /path/to/results/image_updates \
-    --clip_len 5 --crop_size 256 --max_samples 1000 \
+    --clip_len 5 --crop_size 256 --max_samples 100000 \
     --metric_frames all --frequency_sigma 1.0 --device cuda:0
 ```
 
