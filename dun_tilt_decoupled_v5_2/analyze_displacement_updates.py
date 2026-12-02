@@ -86,7 +86,7 @@ def parser():
     p.add_argument('--device',default='auto')
     p.add_argument('--clip_len',type=int,default=5,help='0 reads checkpoint clip_len')
     p.add_argument('--crop_size','--test_crop_size',dest='crop_size',type=int,default=256)
-    p.add_argument('--max_samples',type=int,default=1000,help='0 uses all remaining samples')
+    p.add_argument('--max_samples',type=int,default=100000,help='0 uses all remaining samples')
     p.add_argument('--sample_start',type=int,default=0)
     p.add_argument('--metric_frames',choices=['all','valid'],default='all')
     p.add_argument('--list_format',choices=['auto','clean_degraded','clean_degraded_flow'],default='auto')
