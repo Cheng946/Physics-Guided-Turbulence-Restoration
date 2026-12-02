@@ -38,7 +38,7 @@ def main():
     p.add_argument('--weights',choices=['auto','model','ema'],default='ema');
     p.add_argument('--device',default='auto')
     p.add_argument('--clip_len',type=int,default=5);p.add_argument('--crop_size',type=int,default=256)
-    p.add_argument('--max_samples',type=int,default=1000);p.add_argument('--sample_start',type=int,default=0)
+    p.add_argument('--max_samples',type=int,default=100000);p.add_argument('--sample_start',type=int,default=0)
     p.add_argument('--list_format',choices=['auto','clean_degraded','clean_degraded_flow'],default='auto')
     p.add_argument('--path_prefix_old',default='');p.add_argument('--path_prefix_new',default='')
     p.add_argument('--fit_stride',type=int,default=8);p.add_argument('--ridge',type=float,default=1e-4)
