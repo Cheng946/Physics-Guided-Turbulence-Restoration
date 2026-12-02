@@ -1,0 +1,588 @@
+--- dun_tilt_decoupled_v4/dun_tilt/model.py	2026-09-03 08:03:05.980181190 +0000
++++ dun_tilt_decoupled_v5_2/dun_tilt/model.py	2026-09-03 08:19:13.912148624 +0000
+@@ -30,6 +30,19 @@
+     "raw_consensus_steps",
+ )
+ 
++# v5/v5.1 experimental spatial gates are intentionally absent in v5.2.
++# They may be ignored when importing such checkpoints, but the recommended
++# v5.2 baseline is the stronger v4 checkpoint.
++V5_REMOVED_PARAMETER_PREFIXES = (
++    "flow_dc_gates.",
++    "image_dc_gates.",
++)
++
++REMOVED_EXPERIMENTAL_PARAMETER_PREFIXES = (
++    *V3_REMOVED_PARAMETER_PREFIXES,
++    *V5_REMOVED_PARAMETER_PREFIXES,
++)
++
+ 
+ def bounded_positive_scale(raw: torch.Tensor, max_log_scale: float) -> torch.Tensor:
+     """Return a positive scale with exact identity at raw=0.
+@@ -56,11 +69,11 @@
+     """
+     ignored = [
+         key for key in state_dict
+-        if key.startswith(V3_REMOVED_PARAMETER_PREFIXES)
++        if key.startswith(REMOVED_EXPERIMENTAL_PARAMETER_PREFIXES)
+     ]
+     filtered = {
+         key: value for key, value in state_dict.items()
+-        if not key.startswith(V3_REMOVED_PARAMETER_PREFIXES)
++        if not key.startswith(REMOVED_EXPERIMENTAL_PARAMETER_PREFIXES)
+     }
+     incompatible = model.load_state_dict(filtered, strict=False)
+     allowed_missing = [
+@@ -80,6 +93,21 @@
+     return allowed_missing, ignored
+ 
+ 
++def scale_gradient(x: torch.Tensor, scale: float) -> torch.Tensor:
++    """Keep the forward value unchanged while scaling its backward gradient.
++
++    ``x.detach() + scale * (x - x.detach())`` is numerically equal to ``x`` in
++    the forward pass.  Only the gradient flowing through this edge is multiplied
++    by ``scale``.  v5.2 uses it to reduce image-restoration gradients that feed
++    back into the flow subproblem without changing the physical forward model.
++    """
++    scale = float(scale)
++    if not 0.0 <= scale <= 1.0:
++        raise ValueError("image_to_flow_grad_scale must be in [0, 1]")
++    detached = x.detach()
++    return detached + scale * (x - detached)
++
++
+ def clamp_identity_grad(x: torch.Tensor, low: float, high: float) -> torch.Tensor:
+     """Clamp in the forward pass while keeping an identity backward derivative.
+ 
+@@ -392,9 +420,16 @@
+             "image_prox_scale_max": float(ips.max()),
+         }
+ 
+-    def forward(self, degraded: torch.Tensor, return_all: bool = True) -> Dict[str, torch.Tensor | List[torch.Tensor]]:
++    def forward(
++        self,
++        degraded: torch.Tensor,
++        return_all: bool = True,
++        image_to_flow_grad_scale: float = 1.0,
++    ) -> Dict[str, torch.Tensor | List[torch.Tensor]]:
+         if degraded.ndim != 5 or degraded.size(2) != 3:
+             raise ValueError("degraded must have shape [B,T,3,H,W]")
++        if not 0.0 <= float(image_to_flow_grad_scale) <= 1.0:
++            raise ValueError("image_to_flow_grad_scale must be in [0, 1]")
+ 
+         temporal_mean = degraded.mean(dim=1, keepdim=True).expand_as(degraded)
+         temporal_median = degraded.median(dim=1, keepdim=True).values.expand_as(degraded)
+@@ -403,7 +438,13 @@
+ 
+         flow = self.flow_init(degraded)
+         inverse_flow = self._invert(flow)
+-        x = warp_sequence(degraded, inverse_flow)
++
++        # v5.2 gradient decoupling.  The scaled-flow branch is *exactly* equal
++        # to ``flow`` numerically, so inference and all forward metrics are
++        # unchanged.  Only image-side gradients sent back to flow are reduced.
++        image_flow = scale_gradient(flow, image_to_flow_grad_scale)
++        image_inverse_flow = self._invert(image_flow)
++        x = warp_sequence(degraded, image_inverse_flow)
+ 
+         x_stages: List[torch.Tensor] = []
+         flow_stages: List[torch.Tensor] = []
+@@ -465,16 +506,20 @@
+             inverse_flow = self._invert(flow)
+ 
+             # Approximate image-space adjoint/data consistency on the clear grid.
+-            y_hat = warp_sequence(x, flow)
+-            residual = y_hat - degraded
+-            adjoint_residual = warp_sequence(residual, inverse_flow)
++            # Use a gradient-scaled copy of flow here. Forward values are
++            # identical to v4; only the image->flow backward coupling changes.
++            image_flow = scale_gradient(flow, image_to_flow_grad_scale)
++            image_inverse_flow = self._invert(image_flow)
++            image_y_hat = warp_sequence(x, image_flow)
++            image_residual = image_y_hat - degraded
++            adjoint_residual = warp_sequence(image_residual, image_inverse_flow)
+             image_step = F.softplus(self.raw_image_steps[k])
+             image_precond = bounded_positive_scale(
+                 self.raw_image_precond[k], self.cfg.unfolding_log_scale
+             ).view(1, 1, 3, 1, 1)
+             x_dc = x - image_step * image_precond * adjoint_residual
+ 
+-            inverse_warped_y = warp_sequence(degraded, inverse_flow)
++            inverse_warped_y = warp_sequence(degraded, image_inverse_flow)
+             aligned_mean = inverse_warped_y.mean(dim=1, keepdim=True).expand_as(inverse_warped_y)
+             aligned_median = (
+                 inverse_warped_y.median(dim=1, keepdim=True).values.expand_as(inverse_warped_y)
+--- dun_tilt_decoupled_v4/dun_tilt/train_ddp.py	2026-09-03 08:03:05.104137074 +0000
++++ dun_tilt_decoupled_v5_2/dun_tilt/train_ddp.py	2026-09-03 08:17:01.490056540 +0000
+@@ -81,6 +81,16 @@
+     )
+ 
+     p.add_argument("--epochs", type=int, default=200)
++    p.add_argument(
++        "--schedule_epochs",
++        type=int,
++        default=200,
++        help=(
++            "Length of the fresh warmup+cosine schedule. v5.2 defaults to the exact "
++            "v4 200-epoch schedule even if --epochs is extended; epochs after this "
++            "stay at min_lr."
++        ),
++    )
+     p.add_argument("--lr", type=float, default=1e-4)
+     p.add_argument("--flow_lr_scale", type=float, default=1.0, help="Joint-training LR multiplier for the original flow branch")
+     p.add_argument(
+@@ -112,6 +122,24 @@
+         help="Allow a checkpoint without explicit degraded_to_clear metadata",
+     )
+     p.add_argument("--log_every", type=int, default=20)
++    p.add_argument("--log_csv_name", default="train_log_v5_2.csv")
++    p.add_argument(
++        "--image_to_flow_grad_scale",
++        type=float,
++        default=0.20,
++        help=(
++            "Joint-training gradient coupling from the image-restoration branch back "
++            "to flow. 1.0 exactly reproduces v4 backward coupling; 0 fully detaches "
++            "the image branch from flow. Forward values are unchanged for any value."
++        ),
++    )
++    p.add_argument("--ema_decay", type=float, default=0.999)
++    p.add_argument("--disable_ema", action="store_true")
++    p.add_argument(
++        "--disable_ema_validation",
++        action="store_true",
++        help="Update/save EMA but skip the second validation pass.",
++    )
+ 
+     p.add_argument("--w_image", type=float, default=1.0)
+     p.add_argument("--w_ssim", type=float, default=0.2)
+@@ -327,6 +355,38 @@
+         }
+ 
+ 
++class ModelEMA:
++    """Exponential moving average of DUN-Tilt weights."""
++
++    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
++        if not 0.0 < float(decay) < 1.0:
++            raise ValueError("ema_decay must be in (0, 1)")
++        self.decay = float(decay)
++        self.ema = copy.deepcopy(model).eval()
++        for param in self.ema.parameters():
++            param.requires_grad_(False)
++
++    @torch.no_grad()
++    def update(self, model: torch.nn.Module) -> None:
++        ema_state = self.ema.state_dict()
++        model_state = model.state_dict()
++        for name, ema_value in ema_state.items():
++            model_value = model_state[name].detach()
++            if torch.is_floating_point(ema_value):
++                ema_value.mul_(self.decay).add_(
++                    model_value.to(device=ema_value.device, dtype=ema_value.dtype),
++                    alpha=1.0 - self.decay,
++                )
++            else:
++                ema_value.copy_(model_value.to(device=ema_value.device))
++
++    def state_dict(self) -> dict:
++        return self.ema.state_dict()
++
++    def load_state_dict(self, state_dict: dict) -> None:
++        load_dun_tilt_state_dict_compatible(self.ema, state_dict)
++
++
+ UNFOLDING_PARAMETER_PREFIXES = (
+     "raw_flow_precond",
+     "raw_image_precond",
+@@ -481,11 +541,24 @@
+     return [float(group["lr"]) for group in optimizer.param_groups]
+ 
+ 
+-def save_checkpoint(path: Path, model, optimizer, scheduler, scaler, epoch, best_psnr, args):
++def save_checkpoint(
++    path: Path,
++    model,
++    optimizer,
++    scheduler,
++    scaler,
++    epoch,
++    best_psnr,
++    args,
++    ema: ModelEMA | None = None,
++    best_ema_psnr: float = -1.0,
++):
+     raw_model = model.module if isinstance(model, DDP) else model
+     scheduled_lrs = [float(group["lr"]) for group in optimizer.param_groups]
+     state = {
+         "model": raw_model.state_dict(),
++        "ema_model": ema.state_dict() if ema is not None else None,
++        "ema_decay": ema.decay if ema is not None else None,
+         "model_config": asdict(raw_model.cfg),
+         "optimizer": optimizer.state_dict(),
+         "optimizer_param_names": optimizer_parameter_names(raw_model, optimizer),
+@@ -500,12 +573,13 @@
+         "scaler": scaler.state_dict() if scaler is not None else None,
+         "epoch": epoch,
+         "best_psnr": best_psnr,
++        "best_ema_psnr": best_ema_psnr,
+         "args": vars(args),
+         "flow_direction": FLOW_DIRECTION,
+         "flow_definition": FLOW_DEFINITION,
+         "flow_layout": "[2,H,W]",
+         "flow_channels": ["dx_horizontal", "dy_vertical"],
+-        "project_version": "v4_conservative_unfolding",
++        "project_version": "v5.2_v4_baseline_ema_grad_decoupling",
+     }
+     torch.save(state, path)
+ 
+@@ -563,6 +637,13 @@
+         "w_image_physics": float,
+         "w_smooth": float,
+     }
++    project_version = str(ckpt.get("project_version", ""))
++    if project_version.startswith("v5.2"):
++        training_fields.update({
++            "image_to_flow_grad_scale": float,
++            "ema_decay": float,
++            "schedule_epochs": int,
++        })
+     for name, cast in training_fields.items():
+         if name not in train_args:
+             continue
+@@ -607,6 +688,7 @@
+     criterion,
+     optimizer,
+     scaler,
++    ema,
+     device,
+     epoch,
+     args,
+@@ -640,7 +722,11 @@
+         sync_context = model.no_sync() if isinstance(model, DDP) and not do_step else nullcontext()
+         with sync_context:
+             with amp_context(device, args.amp):
+-                outputs = model(degraded, return_all=True)
++                outputs = model(
++                    degraded,
++                    return_all=True,
++                    image_to_flow_grad_scale=args.current_image_to_flow_grad_scale,
++                )
+                 loss_dict = criterion(outputs, clean, degraded, flow_gt, valid_mask=valid_mask)
+                 loss = loss_dict["loss"] / args.accum_steps
+ 
+@@ -659,6 +745,9 @@
+                 scaler.update()
+             else:
+                 optimizer.step()
++            if ema is not None:
++                raw_model = model.module if isinstance(model, DDP) else model
++                ema.update(raw_model)
+             optimizer.zero_grad(set_to_none=True)
+ 
+         for k, v in loss_dict.items():
+@@ -695,7 +784,7 @@
+         flow_gt = batch["flow"].to(device, non_blocking=True)
+         valid_mask = batch["valid_mask"].to(device, non_blocking=True)
+         with amp_context(device, args.amp):
+-            outputs = model(degraded, return_all=True)
++            outputs = model(degraded, return_all=True, image_to_flow_grad_scale=1.0)
+             loss_dict = criterion(outputs, clean, degraded, flow_gt, valid_mask=valid_mask)
+             pred = outputs["restored"]
+             mse = (pred.float() - clean.float()).square().flatten(1).mean(1)
+@@ -748,68 +837,43 @@
+     phase: str,
+     train_metrics: dict,
+     val_metrics: dict,
++    ema_val_metrics: dict,
+     image_lr: float,
+     flow_lr: float,
++    unfolding_lr: float,
++    image_to_flow_grad_scale: float,
+     criterion: UnfoldingLoss,
+     best_psnr: float,
++    best_ema_psnr: float,
+ ):
+     header = [
+-        "epoch",
+-        "phase",
+-        "train_loss",
+-        "train_image",
+-        "train_flow_epe",
+-        "train_flow_photo",
+-        "train_image_physics",
+-        "train_valid_ratio",
+-        "train_flow_abs_mean",
+-        "train_flow_sat_ratio",
+-        "val_loss",
+-        "val_psnr",
+-        "val_ssim",
+-        "val_input_psnr",
+-        "val_flow_epe",
+-        "val_zero_flow_epe",
+-        "val_flow_photo",
+-        "val_image_physics",
+-        "val_flow_abs_mean",
+-        "val_flow_sat_ratio",
+-        "image_lr",
+-        "flow_lr",
+-        "w_image",
+-        "w_flow",
+-        "w_flow_photo",
+-        "w_image_physics",
+-        "best_psnr",
++        "epoch", "phase",
++        "train_loss", "train_image", "train_flow_epe", "train_flow_photo",
++        "train_image_physics", "train_valid_ratio", "train_flow_abs_mean", "train_flow_sat_ratio",
++        "val_loss", "val_psnr", "val_ssim", "val_input_psnr", "val_flow_epe",
++        "val_zero_flow_epe", "val_flow_photo", "val_image_physics",
++        "val_flow_abs_mean", "val_flow_sat_ratio",
++        "ema_val_loss", "ema_val_psnr", "ema_val_ssim", "ema_val_flow_epe",
++        "image_lr", "flow_lr", "unfolding_lr", "image_to_flow_grad_scale",
++        "w_image", "w_flow", "w_flow_photo", "w_image_physics",
++        "best_psnr", "best_ema_psnr",
+     ]
+     row = [
+-        epoch,
+-        phase,
+-        train_metrics["loss"],
+-        train_metrics["image"],
+-        train_metrics["flow_epe"],
+-        train_metrics["flow_photo"],
+-        train_metrics["image_physics"],
+-        train_metrics["valid_ratio"],
+-        train_metrics.get("flow_abs_mean", 0.0),
++        epoch, phase,
++        train_metrics["loss"], train_metrics["image"], train_metrics["flow_epe"],
++        train_metrics["flow_photo"], train_metrics["image_physics"],
++        train_metrics["valid_ratio"], train_metrics.get("flow_abs_mean", 0.0),
+         train_metrics.get("flow_sat_ratio", 0.0),
+-        val_metrics.get("loss", 0.0),
+-        val_metrics.get("psnr", 0.0),
+-        val_metrics.get("ssim", 0.0),
+-        val_metrics.get("input_psnr", 0.0),
+-        val_metrics.get("flow_epe", 0.0),
+-        val_metrics.get("zero_flow_epe", 0.0),
+-        val_metrics.get("flow_photo", 0.0),
+-        val_metrics.get("image_physics", 0.0),
+-        val_metrics.get("flow_abs_mean", 0.0),
+-        val_metrics.get("flow_sat_ratio", 0.0),
+-        image_lr,
+-        flow_lr,
+-        criterion.w_image,
+-        criterion.w_flow,
+-        criterion.w_flow_photo,
+-        criterion.w_image_physics,
+-        best_psnr,
++        val_metrics.get("loss", 0.0), val_metrics.get("psnr", 0.0),
++        val_metrics.get("ssim", 0.0), val_metrics.get("input_psnr", 0.0),
++        val_metrics.get("flow_epe", 0.0), val_metrics.get("zero_flow_epe", 0.0),
++        val_metrics.get("flow_photo", 0.0), val_metrics.get("image_physics", 0.0),
++        val_metrics.get("flow_abs_mean", 0.0), val_metrics.get("flow_sat_ratio", 0.0),
++        ema_val_metrics.get("loss", 0.0), ema_val_metrics.get("psnr", 0.0),
++        ema_val_metrics.get("ssim", 0.0), ema_val_metrics.get("flow_epe", 0.0),
++        image_lr, flow_lr, unfolding_lr, image_to_flow_grad_scale,
++        criterion.w_image, criterion.w_flow, criterion.w_flow_photo, criterion.w_image_physics,
++        best_psnr, best_ema_psnr,
+     ]
+     file_exists = log_path.exists()
+     if file_exists:
+@@ -818,7 +882,7 @@
+         if existing_header != header:
+             raise RuntimeError(
+                 f"Existing log header is incompatible: {log_path}. "
+-                "Use a new output directory or start without --resume so the old run is archived."
++                "Use a new output directory or a new --log_csv_name."
+             )
+     with open(log_path, mode="a", encoding="utf-8", newline="") as f:
+         writer = csv.writer(f)
+@@ -839,6 +903,12 @@
+         raise ValueError("unfolding_lr_scale must be in (0, 1]")
+     if args.unfolding_log_scale < 0:
+         raise ValueError("unfolding_log_scale must be >= 0")
++    if args.schedule_epochs < 1:
++        raise ValueError("schedule_epochs must be >= 1")
++    if not 0.0 <= args.image_to_flow_grad_scale <= 1.0:
++        raise ValueError("image_to_flow_grad_scale must be in [0, 1]")
++    if not args.disable_ema and not 0.0 < args.ema_decay < 1.0:
++        raise ValueError("ema_decay must be in (0, 1)")
+ 
+     rank, world_size, local_rank = init_distributed()
+     seed_everything(args.seed, rank)
+@@ -847,7 +917,7 @@
+         print("[AMP] fp16 is unavailable on CPU; running in float32.")
+ 
+     output_dir = Path(args.output_dir)
+-    log_csv_path = output_dir / "train_log.csv"
++    log_csv_path = output_dir / args.log_csv_name
+ 
+     if args.resume.strip().lower() == "auto":
+         auto_checkpoint = output_dir / "last.pt"
+@@ -873,8 +943,9 @@
+         # fresh experiment always has a valid, self-contained log.
+         if not args.resume:
+             run_artifacts = [
+-                output_dir / "train_log.csv",
++                log_csv_path,
+                 output_dir / "best.pt",
++                output_dir / "best_ema.pt",
+                 output_dir / "last.pt",
+                 output_dir / "flow_pretrained.pt",
+                 output_dir / "args.json",
+@@ -1010,13 +1081,15 @@
+         optimizer,
+         base_lrs=[args.lr, args.lr * args.flow_lr_scale, args.lr * args.unfolding_lr_scale],
+         min_lrs=[args.min_lr, args.min_lr * args.flow_lr_scale, args.min_lr * args.unfolding_lr_scale],
+-        total_epochs=args.epochs,
++        total_epochs=args.schedule_epochs,
+         warmup_epochs=args.warmup_epochs,
+     )
+     scaler = GradScaler(enabled=(device.type == "cuda" and args.amp == "fp16")) if device.type == "cuda" else None
+ 
+     start_epoch = 0
+     best_psnr = -1.0
++    best_ema_psnr = -1.0
++    ckpt = None
+     if args.resume:
+         ckpt = load_checkpoint(
+             resume_checkpoint if resume_checkpoint is not None else args.resume,
+@@ -1028,6 +1101,7 @@
+         if args.reset_optimizer:
+             start_epoch = 0
+             best_psnr = -1.0
++            best_ema_psnr = -1.0
+             if is_main(rank):
+                 print(
+                     f"Loaded model weights from {args.resume}; optimizer/scaler reset and epoch reset to 0. "
+@@ -1036,6 +1110,7 @@
+         else:
+             start_epoch = int(ckpt.get("epoch", -1)) + 1
+             best_psnr = float(ckpt.get("best_psnr", -1.0))
++            best_ema_psnr = float(ckpt.get("best_ema_psnr", -1.0))
+             restored_lrs = ckpt.get("_restored_lrs", [])
+             if not args.restart_lr:
+                 if len(restored_lrs) != len(optimizer.param_groups):
+@@ -1066,6 +1141,15 @@
+                 else:
+                     print("[resume optimizer] optimizer moments were not available; LR anchor was still restored.")
+ 
++    raw_net = model.module if isinstance(model, DDP) else model
++    ema = None if args.disable_ema else ModelEMA(raw_net, decay=args.ema_decay)
++    if ema is not None and ckpt is not None and not args.reset_optimizer and ckpt.get("ema_model") is not None:
++        ema.load_state_dict(ckpt["ema_model"])
++        if is_main(rank):
++            print(f"[EMA] restored EMA weights from checkpoint, decay={ema.decay}.")
++    elif ema is not None and is_main(rank):
++        print(f"[EMA] initialized from current model, decay={ema.decay}.")
++
+     if is_main(rank):
+         n_params = sum(p.numel() for p in model.parameters()) / 1e6
+         train_len = len(train_set)
+@@ -1078,7 +1162,9 @@
+             f"flow={FLOW_DIRECTION}, inverse_iterations={args.inverse_iterations}, "
+             f"inverse_relaxation={args.inverse_relaxation}, max_flow_update={args.max_flow_update}, "
+             f"unfolding_log_scale={args.unfolding_log_scale}, flow_lr_scale={args.flow_lr_scale}, "
+-            f"unfolding_lr_scale={args.unfolding_lr_scale}, flow_pretrain_epochs={args.flow_pretrain_epochs}"
++            f"unfolding_lr_scale={args.unfolding_lr_scale}, flow_pretrain_epochs={args.flow_pretrain_epochs}, "
++            f"schedule_epochs={args.schedule_epochs}, image_to_flow_grad_scale={args.image_to_flow_grad_scale}, "
++            f"ema_decay={None if args.disable_ema else args.ema_decay}"
+         )
+ 
+     for epoch in range(start_epoch, args.epochs):
+@@ -1086,6 +1172,7 @@
+ 
+         if epoch < args.flow_pretrain_epochs:
+             phase = "flow_pretrain"
++            args.current_image_to_flow_grad_scale = 1.0
+             # Freeze the image optimizer group while retaining the graph needed
+             # by later unfolding stages. Zero-valued image losses still create
+             # DDP hooks, so find_unused_parameters=False remains valid.
+@@ -1098,6 +1185,7 @@
+             criterion.w_image_physics = 0.0
+         else:
+             phase = "joint"
++            args.current_image_to_flow_grad_scale = float(args.image_to_flow_grad_scale)
+             joint_epoch = epoch - args.flow_pretrain_epochs
+             ramp = (
+                 1.0
+@@ -1123,6 +1211,7 @@
+             criterion,
+             optimizer,
+             scaler,
++            ema,
+             device,
+             epoch,
+             args,
+@@ -1130,6 +1219,9 @@
+             world_size,
+         )
+         val_metrics = validate(model, val_loader, criterion, device, args, world_size) if val_loader else {}
++        ema_val_metrics = {}
++        if val_loader and ema is not None and not args.disable_ema_validation and phase == "joint":
++            ema_val_metrics = validate(ema.ema, val_loader, criterion, device, args, world_size)
+ 
+         # Restore the scheduled (non-phase-masked) LRs before checkpointing.
+         # In flow_pretrain the image group used lr=0 for the epoch, but the saved
+@@ -1140,8 +1232,9 @@
+ 
+         if is_main(rank):
+             print(
+-                f"[epoch {epoch + 1:03d} phase={phase}] train={train_metrics} val={val_metrics} "
++                f"[epoch {epoch + 1:03d} phase={phase}] train={train_metrics} val={val_metrics} ema_val={ema_val_metrics} "
+                 f"image_lr={image_lr_used:.3e} flow_lr={flow_lr_used:.3e} unfolding_lr={unfolding_lr_used:.3e} "
++                f"image_to_flow_grad_scale={args.current_image_to_flow_grad_scale:.3f} "
+                 f"w_flow={criterion.w_flow:.4g} w_flow_photo={criterion.w_flow_photo:.4g} "
+                 f"w_image={criterion.w_image:.4g} w_image_physics={criterion.w_image_physics:.4g}"
+             )
+@@ -1158,6 +1251,8 @@
+                     epoch,
+                     best_psnr,
+                     args,
++                    ema=ema,
++                    best_ema_psnr=best_ema_psnr,
+                 )
+                 print("Flow pretraining complete; saved flow_pretrained.pt")
+ 
+@@ -1175,10 +1270,24 @@
+                     epoch,
+                     best_psnr,
+                     args,
++                    ema=ema,
++                    best_ema_psnr=best_ema_psnr,
+                 )
+                 print(f"New best joint-restoration PSNR: {best_psnr:.4f}; saved best.pt")
+ 
+-            save_checkpoint(output_dir / "last.pt", model, optimizer, scheduler, scaler, epoch, best_psnr, args)
++            current_ema_psnr = ema_val_metrics.get("psnr", -1.0)
++            if phase == "joint" and current_ema_psnr > best_ema_psnr:
++                best_ema_psnr = current_ema_psnr
++                save_checkpoint(
++                    output_dir / "best_ema.pt", model, optimizer, scheduler, scaler,
++                    epoch, best_psnr, args, ema=ema, best_ema_psnr=best_ema_psnr,
++                )
++                print(f"New best EMA PSNR: {best_ema_psnr:.4f}; saved best_ema.pt")
++
++            save_checkpoint(
++                output_dir / "last.pt", model, optimizer, scheduler, scaler, epoch, best_psnr, args,
++                ema=ema, best_ema_psnr=best_ema_psnr,
++            )
+             print(f"Saved latest checkpoint to last.pt (epoch {epoch + 1})")
+             write_log_csv(
+                 log_path=log_csv_path,
+@@ -1186,10 +1295,14 @@
+                 phase=phase,
+                 train_metrics=train_metrics,
+                 val_metrics=val_metrics,
++                ema_val_metrics=ema_val_metrics,
+                 image_lr=image_lr_used,
+                 flow_lr=flow_lr_used,
++                unfolding_lr=unfolding_lr_used,
++                image_to_flow_grad_scale=args.current_image_to_flow_grad_scale,
+                 criterion=criterion,
+                 best_psnr=best_psnr,
++                best_ema_psnr=best_ema_psnr,
+             )
+ 
+     if world_size > 1:
