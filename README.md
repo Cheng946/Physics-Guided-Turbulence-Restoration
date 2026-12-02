@@ -333,8 +333,4 @@ The replacement scripts save fitted rules as JSON files. Evaluation outputs incl
 - The two projects provide generation and restoration code; they do not by themselves provide the exact generated data, pretrained checkpoints, or all third-party metric weights used in the manuscript.
 - Script defaults and the manuscript configuration are not identical in every case. Record the actual command and saved arguments for each experiment.
 
-## Citation and Contact
-
-If this implementation supports your research, please cite **Physics-Guided Deep Unfolding Network for Interpretable Turbulence-Induced Pixel Shift Restoration**, by Jiuming Cheng, Shuai Li, Jianyu Li, Wenqing Xu, and Wenyue Zhu. Formal publication details will be added when available.
-
 For implementation questions, please open an issue in this repository.
