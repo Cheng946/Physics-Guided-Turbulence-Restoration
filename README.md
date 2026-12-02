@@ -159,7 +159,7 @@ torchrun --standalone --nproc_per_node=2 dun_tilt/train_ddp.py \
     --amp fp16 --seed 3407 --ema_decay 0.999
 ```
 
-`--batch_size` is the per-GPU batch size. Two GPUs with a batch size of two give a global batch size of four without gradient accumulation. The command explicitly sets the manuscript's sample limits because the uploaded training script defaults to smaller limits of 3,500 and 500.
+`--batch_size` is the per-GPU batch size. Two GPUs with a batch size of two give a global batch size of four without gradient accumulation.
 
 Training begins with displacement-focused pretraining and then introduces the joint restoration objective. Use the saved training arguments and checkpoint configuration when reproducing a specific experiment.
 
@@ -175,13 +175,13 @@ python dun_tilt/dun_tilt_test_partial.py \
     --output_dir /path/to/results/synthetic \
     --list_format clean_degraded_flow \
     --clip_len 5 --test_crop_size 256 \
-    --sample_start 0 --max_samples 1000 \
+    --sample_start 0 --max_samples 100000 \
     --device cuda:0 --amp none \
     --lpips_space rgb --lpips_net alex \
     --ci_bootstrap 5000 --ci_seed 3407
 ```
 
-This example selects the first 1,000 nonempty entries. Use `--max_samples 0` to evaluate all remaining entries, or set the exact sample range used for the desired paper experiment.
+This example selects the first 100,000 nonempty entries. Use `--max_samples 0` to evaluate all remaining entries, or set the exact sample range used for the desired paper experiment.
 
 The reader selects a centered temporal clip when a list entry contains more than five frames and applies a deterministic center crop. Evaluation covers the selected clip frames. Reported metrics include PSNR and SSIM (higher is better) and LPIPS (lower is better). Ground-truth flow entries additionally support displacement diagnostics.
 
@@ -295,7 +295,7 @@ python initializer_analytic_rule.py --mode fit \
     --data_list /path/to/generated_dataset/train.txt \
     --rule /path/to/rules/initializer.json \
     --output_dir /path/to/results/initializer_fit \
-    --clip_len 5 --crop_size 256 --max_samples 1000
+    --clip_len 5 --crop_size 256 --max_samples 350000
 ```
 
 Evaluate the fitted rule and initialization baselines:
@@ -306,7 +306,7 @@ python initializer_analytic_rule.py --mode evaluate \
     --data_list /path/to/generated_dataset/test.txt \
     --rule /path/to/rules/initializer.json \
     --output_dir /path/to/results/initializer_replacement \
-    --clip_len 5 --crop_size 256 --max_samples 1000
+    --clip_len 5 --crop_size 256 --max_samples 350000
 ```
 
 The experiment compares the original initializer, zero displacement, constant displacement, and the fitted registration-based analytical rule. The original displacement inversion and image warping operations remain in use.
