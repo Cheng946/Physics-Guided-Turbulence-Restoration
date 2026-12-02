@@ -79,7 +79,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--max_samples",
         type=int,
-        default=1000,
+        default=100000,
         help="Maximum number of test samples to load; <=0 loads all samples after sample_start",
     )
     p.add_argument("--path_prefix_old", default="")
